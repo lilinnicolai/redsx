@@ -27,7 +27,6 @@ def health_check():
 
 def send_telegram(message):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Token o Chat ID mancanti!")
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
@@ -42,24 +41,34 @@ def compute_rsi(series, period=14):
     rs = gain / loss
     return 100 - (100 / (1 + rs))
 
-def is_strict_pivot_low(lows, idx, left, right):
-    val = lows.iloc[idx]
-    # Tutte le candele a sinistra e a destra devono essere STRETTAMENTE maggiori (> val)
-    left_ok = (lows.iloc[idx - left : idx] > val).all()
-    right_ok = (lows.iloc[idx + 1 : idx + right + 1] > val).all()
+def is_strict_pivot_low(series, idx, left, right):
+    val = series.iloc[idx]
+    left_ok = (series.iloc[idx - left : idx] > val).all()
+    right_ok = (series.iloc[idx + 1 : idx + right + 1] > val).all()
     return left_ok and right_ok
 
-def is_strict_pivot_high(highs, idx, left, right):
-    val = highs.iloc[idx]
-    # Tutte le candele a sinistra e a destra devono essere STRETTAMENTE minori (< val)
-    left_ok = (highs.iloc[idx - left : idx] < val).all()
-    right_ok = (highs.iloc[idx + 1 : idx + right + 1] < val).all()
+def is_strict_pivot_high(series, idx, left, right):
+    val = series.iloc[idx]
+    left_ok = (series.iloc[idx - left : idx] < val).all()
+    right_ok = (series.iloc[idx + 1 : idx + right + 1] < val).all()
     return left_ok and right_ok
+
+def get_local_rsi_min(rsi_series, idx):
+    # Prende il minimo RSI intorno al pivot (idx-1, idx, idx+1) per allineare shadow e chiusure
+    start = max(0, idx - 1)
+    end = min(len(rsi_series), idx + 2)
+    return rsi_series.iloc[start:end].min()
+
+def get_local_rsi_max(rsi_series, idx):
+    start = max(0, idx - 1)
+    end = min(len(rsi_series), idx + 2)
+    return rsi_series.iloc[start:end].max()
 
 def analyze_pair(symbol):
     try:
-        ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=70)
-        if not ohlcv or len(ohlcv) < 30:
+        # Scarica 100 candele per avere uno storico RSI identico a TradingView
+        ohlcv = exchange.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=100)
+        if not ohlcv or len(ohlcv) < 50:
             return
             
         df = pd.DataFrame(ohlcv[:-1], columns=['time', 'open', 'high', 'low', 'close', 'volume'])
@@ -68,40 +77,60 @@ def analyze_pair(symbol):
         p_idx = len(df) - 1 - PIVOT_RIGHT
         candle_time = datetime.datetime.fromtimestamp(df['time'].iloc[p_idx] / 1000, tz=datetime.timezone.utc).strftime('%H:%M')
 
-        # 1. DIVERGENZA REGOLARE RIALZISTA (Minimo di prezzo più basso | Minimo RSI più alto)
+        # 1. DIVERGENZA REGOLARE RIALZISTA
         if is_strict_pivot_low(df['low'], p_idx, PIVOT_LEFT, PIVOT_RIGHT):
-            # Cerca il primo vero pivot low precedente (almeno PIVOT_LEFT candele prima)
-            for prev in range(p_idx - PIVOT_LEFT, max(PIVOT_LEFT, p_idx - 40), -1):
+            curr_low = df['low'].iloc[p_idx]
+            curr_rsi = get_local_rsi_min(df['rsi'], p_idx)
+
+            # Cerca il pivot precedente negli ultimi 35 minuti
+            for prev in range(p_idx - PIVOT_LEFT, max(PIVOT_LEFT + 1, p_idx - 35), -1):
                 if is_strict_pivot_low(df['low'], prev, PIVOT_LEFT, PIVOT_RIGHT):
-                    # Controlla che nessuna candela intermedia sia scesa sotto al nuovo pivot
+                    prev_low = df['low'].iloc[prev]
+                    prev_rsi = get_local_rsi_min(df['rsi'], prev)
+
+                    # Nessuna candela intermedia deve aver bucato né il vecchio minimo né il nuovo minimo
                     between_lows = df['low'].iloc[prev + 1 : p_idx]
-                    if not between_lows.empty and (between_lows <= df['low'].iloc[p_idx]).any():
+                    if not between_lows.empty and (between_lows <= min(prev_low, curr_low)).any():
                         break
-                    
-                    # Verifica divergenza regolare
-                    if df['low'].iloc[p_idx] < df['low'].iloc[prev] and df['rsi'].iloc[p_idx] > df['rsi'].iloc[prev]:
+
+                    # Verifica che l'RSI attuale sia effettivamente un minimo locale rispetto alle candele vicine
+                    rsi_window = df['rsi'].iloc[p_idx - PIVOT_LEFT : p_idx + PIVOT_RIGHT + 1]
+                    if curr_rsi > rsi_window.min() + 0.5:
+                        break
+
+                    # Condizione Divergenza Regolare Rialzista: Prezzo LL (Lower Low) e RSI HL (Higher Low)
+                    if curr_low < prev_low and curr_rsi > prev_rsi + 1.0:
                         msg = (f"🟢 *Divergenza Regolare RIALZISTA (1m - Coinbase)*\n"
                                f"Coppia: *{symbol}*\n"
                                f"Pivot alle: `{candle_time}` UTC\n"
-                               f"Chiusura: `${df['close'].iloc[-1]}` | RSI: `{df['rsi'].iloc[p_idx]:.1f}`")
+                               f"Chiusura: `${df['close'].iloc[-1]}` | RSI: `{curr_rsi:.1f}` (prev: `{prev_rsi:.1f}`)")
                         send_telegram(msg)
-                    break  # Confronta sempre e solo con il pivot strutturale immediatamente precedente
+                    break
 
-        # 2. DIVERGENZA REGOLARE RIBASSISTA (Massimo di prezzo più alto | Massimo RSI più basso)
+        # 2. DIVERGENZA REGOLARE RIBASSISTA
         if is_strict_pivot_high(df['high'], p_idx, PIVOT_LEFT, PIVOT_RIGHT):
-            for prev in range(p_idx - PIVOT_LEFT, max(PIVOT_LEFT, p_idx - 40), -1):
+            curr_high = df['high'].iloc[p_idx]
+            curr_rsi = get_local_rsi_max(df['rsi'], p_idx)
+
+            for prev in range(p_idx - PIVOT_LEFT, max(PIVOT_LEFT + 1, p_idx - 35), -1):
                 if is_strict_pivot_high(df['high'], prev, PIVOT_LEFT, PIVOT_RIGHT):
-                    # Controlla che nessuna candela intermedia sia salita sopra al nuovo pivot
+                    prev_high = df['high'].iloc[prev]
+                    prev_rsi = get_local_rsi_max(df['rsi'], prev)
+
                     between_highs = df['high'].iloc[prev + 1 : p_idx]
-                    if not between_highs.empty and (between_highs >= df['high'].iloc[p_idx]).any():
+                    if not between_highs.empty and (between_highs >= max(prev_high, curr_high)).any():
                         break
 
-                    # Verifica divergenza regolare
-                    if df['high'].iloc[p_idx] > df['high'].iloc[prev] and df['rsi'].iloc[p_idx] < df['rsi'].iloc[prev]:
+                    rsi_window = df['rsi'].iloc[p_idx - PIVOT_LEFT : p_idx + PIVOT_RIGHT + 1]
+                    if curr_rsi < rsi_window.max() - 0.5:
+                        break
+
+                    # Condizione Divergenza Regolare Ribassista: Prezzo HH (Higher High) e RSI LH (Lower High)
+                    if curr_high > prev_high and curr_rsi < prev_rsi - 1.0:
                         msg = (f"🔴 *Divergenza Regolare RIBASSISTA (1m - Coinbase)*\n"
                                f"Coppia: *{symbol}*\n"
                                f"Pivot alle: `{candle_time}` UTC\n"
-                               f"Chiusura: `${df['close'].iloc[-1]}` | RSI: `{df['rsi'].iloc[p_idx]:.1f}`")
+                               f"Chiusura: `${df['close'].iloc[-1]}` | RSI: `{curr_rsi:.1f}` (prev: `{prev_rsi:.1f}`)")
                         send_telegram(msg)
                     break
 
@@ -109,7 +138,7 @@ def analyze_pair(symbol):
         print(f"Errore su {symbol}: {e}")
 
 def bot_loop():
-    send_telegram("🚀 *Bot RSI 1m (Pivot rigorosi) aggiornato e avviato!*")
+    send_telegram("🚀 *Bot RSI 1m (Filtro Doppio Pivot Prezzo+RSI) avviato!*")
     while True:
         now = datetime.datetime.now(datetime.timezone.utc)
         sleep_seconds = 60 - now.second + 1
